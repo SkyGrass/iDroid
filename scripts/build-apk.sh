@@ -13,7 +13,15 @@ JAR="$SDK/platforms/android-37.0/android.jar"
 [ -f "$JAR" ] || JAR="$SDK/platforms/android-37/android.jar"
 [ -f "$JAR" ] || JAR="$SDK/platforms/android-36/android.jar"
 [ -f "$JAR" ] || { echo "Install Android SDK Platform 37 (or 36)" >&2; exit 1; }
-O=build/apk
+# Parallel-install variant: isolated output dir + app source copy so an
+# existing build/apk/idroid.apk is never touched.
+APPDIR=app
+APK_NAME=idroid.apk
+if [ "${IDROID_VARIANT:-}" = carplay ]; then
+  O=build/apk-carplay-final
+  APPDIR="$O/carplay-src"
+  APK_NAME=idroid-carplay.apk
+fi
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
 # is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and
@@ -41,9 +49,32 @@ APKSIGNER="$(tool "$BT/apksigner")"
 # The zip of the APK's entries; without it nothing can be added to base.apk.
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
-"$BT/aapt2" compile --dir app/res -o "$O/res.zip"
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
-  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
+set --
+if [ "${IDROID_VARIANT:-}" = carplay ]; then
+  # Keep the Java package (used by JNI); change only Android identity so this
+  # coexists with the installed dev.idroid.panel. Copy app/ then rewrite identity.
+  cp -R app "$APPDIR"
+  package=dev.idroid.carplay
+  # Do NOT change manifest package= itself: R.java must stay in dev.idroid.panel
+  # (the Java package used by the sources). --rename-manifest-package changes the
+  # final APK identity; only the Android-unique authorities/affinity need rewriting.
+  sed -i -e 's/android:label="iDroid"/android:label="iDroid CarPlay"/' \
+    -e "s/dev\.idroid\.panel\.settings/$package.settings/g" \
+    -e "s/dev\.idroid\.panel\.logs/$package.logs/g" \
+    -e "s/dev\.idroid\.panel\.privilege/$package.privilege/g" \
+    -e "s/dev\.idroid\.panel\.shizuku/$package.shizuku/g" \
+    -e "s/dev\.idroid\.panel\.files/$package.files/g" "$APPDIR/AndroidManifest.xml"
+  sed -i -e "s/dev\.idroid\.panel/$package/g" "$APPDIR/res/xml/shortcuts.xml"
+  # Rewrite only quoted string literals (authorities, actions, sockets); leave
+  # package/import statements untouched so R.java resolution still works.
+  grep -rl "\"dev\.idroid\.panel\." "$APPDIR/src" --include='*.java' | while IFS= read -r jf; do
+    sed -i "s/\"dev\.idroid\.panel\./\"$package./g" "$jf"
+  done
+  set -- --rename-manifest-package "$package"
+fi
+"$BT/aapt2" compile --dir "$APPDIR/res" -o "$O/res.zip"
+"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$APPDIR/AndroidManifest.xml" --java "$O/gen" \
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$@" "$O/res.zip"
 # javac 8 predates --release; newer javac needs it so android.jar (built for a
 # newer Java) can be read while emitting Java 8 bytecode. Pick the right form.
 if javac --release 8 -version >/dev/null 2>&1; then
@@ -63,16 +94,19 @@ case "$(uname -s)" in
     ;;
 esac
 JAR_CP="$(winpath "$JAR")"
-if [ -d app/hidden-api ]; then
-  javac $JAVAC_RELEASE -Xlint:-options -cp "$JAR_CP" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
+if [ -d "$APPDIR/hidden-api" ]; then
+  javac $JAVAC_RELEASE -Xlint:-options -cp "$JAR_CP" -d "$O/hidden-classes" $(find "$APPDIR/hidden-api" -name '*.java')
 fi
-RUNTIME_JARS="$(ls app/libs/runtime/*.jar 2>/dev/null || true)"
+RUNTIME_JARS="$(ls "$APPDIR"/libs/runtime/*.jar 2>/dev/null || true)"
 JAVAC_CP="$(winpath "$JAR")${CP_SEP}$(winpath "$O/hidden-classes")"
 for rj in $RUNTIME_JARS; do JAVAC_CP="$JAVAC_CP${CP_SEP}$(winpath "$rj")"; done
-javac $JAVAC_RELEASE -Xlint:-options -cp "$JAVAC_CP" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
+javac $JAVAC_RELEASE -Xlint:-options -cp "$JAVAC_CP" -d "$O/classes" $(find "$APPDIR/src" "$O/gen" -name '*.java')
 # d8 reads a file of its own arguments, which keeps the command line short: where the SDK's
 # wrapper is a batch file, the shell hands it to cmd.exe, which limits what a command line
 # may carry, and the app's classes are more than that.
+if [ "${IDROID_VARIANT:-}" = carplay ]; then
+  set -- '-DIDROID_DISPLAY_LINK_NAME="idroid-carplay-display"'
+fi
 find "$O/classes" -name '*.class' > "$O/dex-args.txt"
 for rj in $RUNTIME_JARS; do printf '%s\n' "$rj" >> "$O/dex-args.txt"; done
 "$D8" --lib "$JAR" --min-api 26 --output "$O/dex" "@$O/dex-args.txt"
@@ -189,9 +223,9 @@ if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 fi
-if [ -f app/libs/LICENSES.txt ]; then
+if [ -f "$APPDIR/libs/LICENSES.txt" ]; then
   mkdir -p "$O/assets"
-  cat app/libs/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  cat "$APPDIR/libs/LICENSES.txt" >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 fi
 if [ -f build/camera/ISP.mediacapture ]; then
@@ -259,6 +293,6 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-"$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
-ls -l "$O/idroid.apk"
+"$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/$APK_NAME" "$O/aligned.apk"
+ls -l "$O/$APK_NAME"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"
