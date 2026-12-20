@@ -90,7 +90,19 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/video.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
-(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
+# Wireless CarPlay / accessory audio native libraries (from PR #1370). These are
+# self-contained new sources: the Android AVC encoder, USB voice and BlueZ SBC
+# decoder. They build independently of the guest kernel bridge.
+"${CC}++" -std=c++17 -O3 -Wall -Wextra -shared -fPIC -static-libstdc++ -Wl,-z,max-page-size=16384 \
+  -o "$O/lib/arm64-v8a/libidroidavc.so" app/jni/avc_service.cpp app/hw_avc.cpp -landroid -lmediandk -llog
+"$CC" -O2 -Wall -Wextra -shared -fPIC -Wl,-z,max-page-size=16384 -o "$O/lib/arm64-v8a/libidroidvoice.so" app/jni/usb_voice.c
+CARPLAY_LIBS="lib/arm64-v8a/libidroidavc.so lib/arm64-v8a/libidroidvoice.so"
+if [ -s work/bt/sbc-2.1/sbc/sbc.c ]; then
+  sh scripts/build-bluetooth-sbc.sh "$O" "$CC" && CARPLAY_LIBS="$CARPLAY_LIBS lib/arm64-v8a/libidroidsbc.so"
+else
+  echo "build-apk.sh: no work/bt/sbc-2.1: SBC decoder skipped (see docs/bluetooth.md)"
+fi
+(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so $CARPLAY_LIBS)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
