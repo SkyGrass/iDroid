@@ -1,0 +1,61 @@
+#!/usr/bin/env python
+"""Minimal zip CLI shim for scripts/build-apk.sh on hosts without Info-ZIP."""
+import os
+import sys
+import zipfile
+
+args = sys.argv[1:]
+quiet = False
+junk = False
+recursive = False
+while args and args[0].startswith('-') and args[0] != '-':
+    opt = args.pop(0)
+    if opt == '-q':
+        quiet = True
+    elif opt == '-j':
+        junk = True
+    elif opt == '-r':
+        recursive = True
+    else:
+        sys.stderr.write('zip shim: unsupported option %s\n' % opt)
+        sys.exit(2)
+
+if not args:
+    sys.stderr.write('usage: zip [-q] [-j] [-r] archive file...\n')
+    sys.exit(2)
+
+archive, sources = args[0], args[1:]
+entries = []
+for src in sources:
+    if os.path.isdir(src):
+        if not recursive:
+            continue
+        for root, _, files in os.walk(src):
+            for name in files:
+                path = os.path.join(root, name)
+                arc = os.path.relpath(path, os.path.dirname(src) or '.')
+                entries.append((arc.replace(os.sep, '/'), path))
+    elif os.path.isfile(src):
+        arc = os.path.basename(src) if junk else src.lstrip('./')
+        entries.append((arc.replace(os.sep, '/'), src))
+    else:
+        sys.stderr.write('zip shim: missing %s\n' % src)
+        sys.exit(1)
+
+old = []
+if os.path.exists(archive):
+    with zipfile.ZipFile(archive, 'r') as zf:
+        for info in zf.infolist():
+            old.append((info, zf.read(info.filename)))
+new_names = {arc for arc, _ in entries}
+tmp = archive + '.zipshim.tmp'
+with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for info, data in old:
+        if info.filename in new_names:
+            continue
+        zf.writestr(info, data)
+    for arc, path in entries:
+        zf.write(path, arc)
+os.replace(tmp, archive)
+if not quiet:
+    print('zip shim: updated %s (%d entries)' % (archive, len(entries)))

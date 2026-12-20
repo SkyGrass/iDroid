@@ -11,7 +11,8 @@ SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
 JAR="$SDK/platforms/android-37.0/android.jar"
 [ -f "$JAR" ] || JAR="$SDK/platforms/android-37/android.jar"
-[ -f "$JAR" ] || { echo "Install Android SDK Platform 37" >&2; exit 1; }
+[ -f "$JAR" ] || JAR="$SDK/platforms/android-36/android.jar"
+[ -f "$JAR" ] || { echo "Install Android SDK Platform 37 (or 36)" >&2; exit 1; }
 O=build/apk
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
@@ -43,13 +44,32 @@ rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
+# javac 8 predates --release; newer javac needs it so android.jar (built for a
+# newer Java) can be read while emitting Java 8 bytecode. Pick the right form.
+if javac --release 8 -version >/dev/null 2>&1; then
+  JAVAC_RELEASE="--release 8"
+else
+  JAVAC_RELEASE="-source 8 -target 8"
+fi
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    CP_SEP=';'
+    # Windows javac needs native paths; MSYS /d/... paths are not understood.
+    winpath() { cygpath -w "$1"; }
+    ;;
+  *)
+    CP_SEP=':'
+    winpath() { printf '%s\n' "$1"; }
+    ;;
+esac
+JAR_CP="$(winpath "$JAR")"
 if [ -d app/hidden-api ]; then
-  javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
+  javac $JAVAC_RELEASE -Xlint:-options -cp "$JAR_CP" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
 fi
 RUNTIME_JARS="$(ls app/libs/runtime/*.jar 2>/dev/null || true)"
-JAVAC_CP="$JAR:$O/hidden-classes"
-for rj in $RUNTIME_JARS; do JAVAC_CP="$JAVAC_CP:$rj"; done
-javac --release 8 -Xlint:-options -cp "$JAVAC_CP" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
+JAVAC_CP="$(winpath "$JAR")${CP_SEP}$(winpath "$O/hidden-classes")"
+for rj in $RUNTIME_JARS; do JAVAC_CP="$JAVAC_CP${CP_SEP}$(winpath "$rj")"; done
+javac $JAVAC_RELEASE -Xlint:-options -cp "$JAVAC_CP" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
 # d8 reads a file of its own arguments, which keeps the command line short: where the SDK's
 # wrapper is a batch file, the shell hands it to cmd.exe, which limits what a command line
 # may carry, and the app's classes are more than that.
