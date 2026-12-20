@@ -436,6 +436,12 @@ public final class SettingsActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        // Wireless CarPlay: Wi-Fi scan permission and the head-unit hotspot request.
+        if (request == WifiScanPermission.REQUEST) WifiScanPermission.result(this);
+        if (request == 874 && results.length == 1 &&
+                results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                android.os.Build.VERSION.SDK_INT >= 34)
+            AccessorySession.requestHotspot(this);
         if (request == REQUEST_LAN && results.length > 0) {
             getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
             if (lanDetail != null) lanDetail.setText(lanSummary());
@@ -488,6 +494,23 @@ public final class SettingsActivity extends Activity {
                 getString(R.string.settings_device),
                 current.name + " · " + current.system + " " + current.version, null,
                 v -> go(Page.DEVICE));
+        // Wireless CarPlay entry. Requires a phone with Bluetooth LE; the actual
+        // iAP2/RFCOMM and AVC bridge live in the guest kernel and are not wired
+        // up by this port yet — these rows configure the Android-side identity
+        // and head-unit network path.
+        if (current == Device.PHONE && BluetoothLink.supported(this)) {
+            ui.leadingRow(g, R.drawable.nav_wifi, cyan,
+                    "iOS Wi-Fi 扫描权限", "附近网络与当前连接名称", null,
+                    v -> WifiScanPermission.show(this));
+            ui.leadingRow(g, R.drawable.nav_wifi, blue,
+                    "无线 CarPlay", CarPlayPhone.read(Kernel.home(this)) == null
+                            ? "设置本机蓝牙地址" : "已配置 · 修改或清除本机蓝牙地址", null,
+                    v -> CarPlayPhone.show(this, this::render));
+            if (android.os.Build.VERSION.SDK_INT >= 34)
+                ui.leadingRow(g, R.drawable.nav_wifi, indigo,
+                        "车机 Wi-Fi", "选择网络与 AirPlay 服务", null,
+                        v -> AccessorySession.show(this));
+        }
         if (current == Device.MAC)
             desktopDetail = ui.leadingRow(g, R.drawable.ic_ui_home_desktop, blue,
                     getString(R.string.mac_desktop_title), desktopSummary(), null,
