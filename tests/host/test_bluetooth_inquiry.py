@@ -16,9 +16,17 @@ STUBS = {
     "android.content.Context": """
         public static final int RECEIVER_EXPORTED = 1;
         public static BroadcastReceiver listener;
-        public <T> T getSystemService(Class<T> type) { return type.cast(new android.bluetooth.BluetoothManager()); }
+        public <T> T getSystemService(Class<T> type) {
+            if (type == android.media.AudioManager.class) return type.cast(new android.media.AudioManager());
+            return type.cast(new android.bluetooth.BluetoothManager());
+        }
         public void registerReceiver(BroadcastReceiver r, IntentFilter f, String p, Object h, int flags) { listener=r; }
         public void unregisterReceiver(BroadcastReceiver r) { listener=null; }
+    """,
+    "android.media.AudioManager": """
+        public static final int MODE_NORMAL=0, MODE_IN_CALL=2, MODE_IN_COMMUNICATION=3;
+        public static int mode;
+        public int getMode() { return mode; }
     """,
     "android.content.BroadcastReceiver": "public void onReceive(Context c, Intent i) {}",
     "android.content.Intent": """
@@ -40,7 +48,11 @@ STUBS = {
     """,
     "android.content.IntentFilter": "public IntentFilter(String action) {} public void addAction(String action) {}",
     "android.bluetooth.BluetoothManager": """
-        public java.util.List<BluetoothDevice> getConnectedDevices(int p) { return java.util.Collections.emptyList(); }
+        public static boolean gatt;
+        public java.util.List<BluetoothDevice> getConnectedDevices(int p) {
+            return gatt && (p == 7 || p == 8) ? java.util.Collections.singletonList(new BluetoothDevice())
+                    : java.util.Collections.emptyList();
+        }
     """,
     "android.bluetooth.BluetoothProfile": """
         public static final int A2DP=2, HEADSET=1, GATT=7, GATT_SERVER=8, STATE_CONNECTED=2, STATE_DISCONNECTED=0;
@@ -50,9 +62,12 @@ STUBS = {
             ACTION_STATE_CHANGED="state";
         public static int connected;
         public static long started, cancelled;
+        public static boolean bonded;
         public boolean isEnabled() { return true; }
         public int getProfileConnectionState(int profile) { return profile == connected ? 2 : 0; }
-        public java.util.Set<BluetoothDevice> getBondedDevices() { return java.util.Collections.emptySet(); }
+        public java.util.Set<BluetoothDevice> getBondedDevices() {
+            return bonded ? java.util.Collections.singleton(new BluetoothDevice()) : java.util.Collections.emptySet();
+        }
         public boolean isDiscovering() { return false; }
         public boolean startDiscovery() { started = android.os.SystemClock.now; return true; }
         public void cancelDiscovery() { cancelled = android.os.SystemClock.now; }
@@ -70,7 +85,8 @@ STUBS = {
             return o instanceof BluetoothDevice && address.equals(((BluetoothDevice)o).address);
         }
         public int hashCode() { return address.hashCode(); }
-        public boolean isConnected(int transport) { return false; }
+        public static boolean linked;
+        public boolean isConnected(int transport) { return linked; }
         public BluetoothClass cls = new BluetoothClass();
         public String name = "test";
         public BluetoothClass getBluetoothClass() { return cls; }
@@ -162,6 +178,7 @@ public class InquiryReplay {
     private static void results(BluetoothDevice device, Integer expectedRssi, Intent... events) throws Exception {
         SystemClock.now = 350;
         BluetoothAdapter.connected = 0;
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
         Os.shortWrite = Os.ended = Os.acl = false;
         Os.packets.clear();
         java.util.Collections.addAll(Os.broadcasts, events);
@@ -219,23 +236,39 @@ public class InquiryReplay {
         results(device, null, unnamed.putExtra(EXTRA_DISCOVERY_RESULT_TYPE, DEVICE_TYPE_LE), named);
     }
     private static void scan(int profile, boolean car, boolean shortWrite) throws Exception {
+        scan(profile, car, shortWrite, android.media.AudioManager.MODE_NORMAL);
+    }
+    private static void scan(int profile, boolean car, boolean shortWrite, int audioMode) throws Exception {
         SystemClock.now = 350; // BluetoothLink's debounce
         BluetoothAdapter.connected = profile;
         BluetoothAdapter.started = BluetoothAdapter.cancelled = Os.written = -1;
         Os.shortWrite = shortWrite;
         Os.ended = false;
         Os.acl = car && profile == 0;
+        android.media.AudioManager.mode = audioMode;
+        android.util.Log.last = null;
         BluetoothPairing pairing = new BluetoothPairing();
         if (car) pairing.candidate = new BluetoothCarPlay.Candidate();
         BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()}, new BluetoothDiscovery(), pairing, 0);
         check(Context.listener == null);
-        check(BluetoothAdapter.started == (profile == 0 ? 350 : -1));
+        boolean call = audioMode != android.media.AudioManager.MODE_NORMAL;
+        check(BluetoothAdapter.started == (call ? -1 : 350));
+        if (call) {
+            // A voice call is the only link state that keeps inquiry from starting.
+            check("Classic discovery skipped: voice call".equals(android.util.Log.last));
+            // Without a radio inquiry, only the routed A2DP output is still reported.
+            check(Os.written == (profile == BluetoothProfile.A2DP && !car ? 350 + 1280 : -1));
+            check(BluetoothAdapter.cancelled == -1);
+            return;
+        }
         if (car) {
             check(Os.written >= 3100 && Os.written < 5120);
             check(pairing.candidate.sent != shortWrite);
             if (profile == 0) check(BluetoothAdapter.cancelled < 3100);
         } else if (profile == BluetoothProfile.A2DP) {
+            // The routed headset is reported after one interval and the inquiry still runs.
             check(Os.written == 350 + 1280);
+            check(BluetoothAdapter.cancelled >= 5120);
         } else {
             check(Os.written == -1 && BluetoothAdapter.cancelled >= 5120);
         }
@@ -243,6 +276,17 @@ public class InquiryReplay {
     public static void main(String[] args) throws Exception {
         scan(0, false, false);
         scan(BluetoothProfile.A2DP, false, false);
+        scan(BluetoothProfile.HEADSET, false, false);
+        // Connected BLE peers, a GATT client/server and API 37 bonded links no longer block.
+        android.bluetooth.BluetoothManager.gatt = true;
+        scan(0, false, false);
+        android.bluetooth.BluetoothManager.gatt = false;
+        BluetoothAdapter.bonded = BluetoothDevice.linked = true;
+        scan(0, false, false);
+        BluetoothAdapter.bonded = BluetoothDevice.linked = false;
+        // A voice call still holds the radio.
+        scan(0, false, false, android.media.AudioManager.MODE_IN_CALL);
+        scan(BluetoothProfile.A2DP, false, false, android.media.AudioManager.MODE_IN_COMMUNICATION);
         android.os.Build.VERSION.SDK_INT = 31;
         sightings();
         android.os.Build.VERSION.SDK_INT = 36;

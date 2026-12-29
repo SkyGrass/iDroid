@@ -519,14 +519,18 @@ the name in Extended Inquiry Result. Inquiry Cancel, Reset, the response
 limit and the guest's deadline all close the inquiry socket.
 
 Android Classic discovery is system-wide. The panel skips it during another
-discovery or a reported A2DP, headset or GATT connection. On API 37+ it also
-checks bonded devices for active links. It stops its own request when Android
-reports a connection. With one active A2DP output on Android 17 or later,
-the panel can instead report just that encrypted output to the guest, with
-a local RSSI placeholder of zero. It waits one inquiry interval so Settings
-can subscribe on its first visit. Closing the socket cancels the wait.
+discovery or an active voice call (`AudioManager.MODE_IN_CALL` or
+`MODE_IN_COMMUNICATION`); connected A2DP, headset, GATT and bonded LE links
+share the radio with the inquiry and do not block it. A skipped request is
+logged as `Classic discovery skipped: <reason>`. It stops its own request
+when Android reports a new BR/EDR connection. With one active A2DP output on
+Android 17 or later, the panel also reports that encrypted output to the
+guest, with a local RSSI placeholder of zero, after one inquiry interval so
+Settings can subscribe on its first visit; the inquiry still runs for other
+devices and does not report the routed output twice. Closing the socket
+cancels the wait.
 To test radio discovery, put an accessory in discoverable mode before
-opening **Settings → Bluetooth** with Android idle. Look for its name under
+opening **Settings → Bluetooth** with no voice call active. Look for its name under
 Devices. Leave and reopen the page for another scan. After each radio search,
 the `iDroidBluetooth` log counts discovery broadcasts, Classic or dual-mode
 results, those missing RSSI and records sent to the guest. It omits names
@@ -594,7 +598,7 @@ panel needs per-transport bond and encryption information and the actual
 output devices of a playing track. Earlier releases still support
 discovery and the incoming pairing flow above.
 
-1. Put an unpaired Classic A2DP headset in pairing mode with Android idle.
+1. Put an unpaired Classic A2DP headset in pairing mode with no voice call active.
    Open **Settings → Bluetooth** on the virtual iPhone. Decline phone
    visibility if prompted. It is optional for outgoing pairing.
 2. Tap the headset under **Other Devices** and confirm any Android pairing

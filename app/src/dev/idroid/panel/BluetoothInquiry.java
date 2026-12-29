@@ -6,12 +6,12 @@ import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
-import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.media.AudioManager;
 import android.net.MacAddress;
 import android.os.Build;
 import android.os.SystemClock;
@@ -55,23 +55,22 @@ final class BluetoothInquiry extends BroadcastReceiver {
         this.observeAccessory = observeAccessory;
     }
 
-    // Discovery occupies the shared radio. Leave an existing discovery and
-    // active links alone. Never return the adapter's list of bonds.
+    // A phone keeps headsets, watches and other LE peers connected all day.
+    // Inquiry shares the radio with those links (the controller time-slices
+    // BR/EDR inquiry and page/service slots), so only an active voice call
+    // or another discovery keeps it from starting. Never return the
+    // adapter's list of bonds.
+    static String idleReason(Context context, BluetoothAdapter adapter) {
+        if (!adapter.isEnabled()) return "adapter off";
+        if (adapter.isDiscovering()) return "already discovering";
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        if (audio != null && (audio.getMode() == AudioManager.MODE_IN_CALL
+                || audio.getMode() == AudioManager.MODE_IN_COMMUNICATION)) return "voice call";
+        return null;
+    }
+
     static boolean idle(Context context, BluetoothAdapter adapter) {
-        if (!adapter.isEnabled()
-                || adapter.getProfileConnectionState(BluetoothProfile.A2DP) != BluetoothProfile.STATE_DISCONNECTED
-                || adapter.getProfileConnectionState(BluetoothProfile.HEADSET) != BluetoothProfile.STATE_DISCONNECTED)
-            return false;
-        BluetoothManager manager = context.getSystemService(BluetoothManager.class);
-        if (manager == null || !manager.getConnectedDevices(BluetoothProfile.GATT).isEmpty()
-                || !manager.getConnectedDevices(BluetoothProfile.GATT_SERVER).isEmpty()) return false;
-        if (Build.VERSION.SDK_INT >= 37) {
-            for (BluetoothDevice device : adapter.getBondedDevices()) {
-                if (device.isConnected(BluetoothDevice.TRANSPORT_BREDR)
-                        || device.isConnected(BluetoothDevice.TRANSPORT_LE)) return false;
-            }
-        }
-        return !adapter.isDiscovering();
+        return idleReason(context, adapter) == null;
     }
 
     static void scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry,
@@ -81,21 +80,11 @@ final class BluetoothInquiry extends BroadcastReceiver {
         BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = pairing.audio;
         boolean observeAccessory = Build.VERSION.SDK_INT >= 36 && Kernel.carPlayBluetooth();
         BluetoothInquiry receiver = new BluetoothInquiry(fds[0].fd, audio, observeAccessory);
-        if (Build.VERSION.SDK_INT >= 37 && adapter.getProfileConnectionState(BluetoothProfile.A2DP)
-                == BluetoothProfile.STATE_CONNECTED) {
-            // Keep the headset's original one-interval delay. The local
-            // accessory and the routed headset have separate selection state.
-            if (Os.poll(fds, 1280) != 0) return;
-            BluetoothDevice device = BluetoothOutput.active(context, adapter);
-            BluetoothClass cls = device == null ? null : device.getBluetoothClass();
-            if (cls != null && cls.getMajorDeviceClass() == BluetoothClass.Device.Major.AUDIO_VIDEO) {
-                byte[] record = BluetoothDiscovery.accessory(MacAddress.fromString(device.getAddress()).toByteArray(),
-                        deviceClass(cls), 0, device.getName());
-                if (record != null && write(fds, record)) audio.route(record, SystemClock.elapsedRealtime());
-            }
-            if (observeAccessory) receiver.awaitAccessory(fds, adapter, pairing, requested);
-            return;
-        }
+        // Android 17 can already route media to a connected A2DP output.
+        // Report that output after the first inquiry interval, as before,
+        // but let the inquiry run as well for other devices.
+        boolean routed = Build.VERSION.SDK_INT >= 37
+                && adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothProfile.STATE_CONNECTED;
         IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_FOUND);
         filter.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
         filter.addAction(BluetoothDevice.ACTION_CLASS_CHANGED);
@@ -108,8 +97,16 @@ final class BluetoothInquiry extends BroadcastReceiver {
         context.registerReceiver(receiver, filter, Manifest.permission.BLUETOOTH_PRIVILEGED, null,
                 Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
         try {
-            if (idle(context, adapter) && !receiver.stopped && Os.poll(fds, 0) == 0)
+            String reason = idleReason(context, adapter);
+            if (reason == null && !receiver.stopped && Os.poll(fds, 0) == 0) {
                 receiver.started = inquiry.tryStart(SystemClock.elapsedRealtime(), adapter::startDiscovery);
+                if (!receiver.started) reason = "startDiscovery refused";
+            }
+            if (reason != null) Log.i("iDroidBluetooth", "Classic discovery skipped: " + reason);
+            // Keep the headset's original one-interval delay. The local
+            // accessory and the routed headset have separate selection state.
+            if (routed && !receiver.stopped && Os.poll(fds, 1280) == 0)
+                receiver.routeActive(fds, context, adapter);
             // An existing link may prevent a radio inquiry. The accessory
             // socket can still arrive, including after ACTION_ACL_CONNECTED.
             if (observeAccessory) receiver.awaitAccessory(fds, adapter, pairing, requested);
@@ -118,6 +115,22 @@ final class BluetoothInquiry extends BroadcastReceiver {
             receiver.stopped = true;
             context.unregisterReceiver(receiver);
             receiver.cancelRadio(adapter);
+        }
+    }
+
+    // Report the active encrypted A2DP output with the placeholder RSSI zero.
+    // A later inquiry sighting of the same device must not send it twice.
+    private void routeActive(StructPollfd[] fds, Context context, BluetoothAdapter adapter)
+            throws ErrnoException {
+        BluetoothDevice device = BluetoothOutput.active(context, adapter);
+        BluetoothClass cls = device == null ? null : device.getBluetoothClass();
+        if (cls == null || cls.getMajorDeviceClass() != BluetoothClass.Device.Major.AUDIO_VIDEO) return;
+        byte[] record = BluetoothDiscovery.accessory(MacAddress.fromString(device.getAddress()).toByteArray(),
+                deviceClass(cls), 0, device.getName());
+        if (record == null || found.containsKey(device)) return;
+        if (write(fds, record)) {
+            found.put(device, null);
+            audio.route(record, SystemClock.elapsedRealtime());
         }
     }
 
