@@ -219,7 +219,7 @@ final class BluetoothDiscovery {
         }
 
         private final LinkedHashMap<Long, Seen<T>> found = new LinkedHashMap<>();
-        private long input, routed, routedAt;
+        private long input, routed, routedAt, inquiry;
 
         private static long address(byte[] p, int offset) {
             long result = 0;
@@ -234,13 +234,20 @@ final class BluetoothDiscovery {
             input = routedAt = 0;
         }
 
+        // Each foreground inquiry re-reports the environment. Remember when
+        // the current one started so route() refreshes a selection published
+        // by an earlier inquiry instead of keeping its expired timestamp.
+        synchronized void begin(long now) { inquiry = now; }
+
         // The active media route is not a radio sighting. It can authorize
         // a new guest association, never a new Android bond.
         synchronized void route(byte[] record, long now) {
             long key = address(record, 0);
-            // Keep the first publication time of the same output during a
-            // live inquiry so a tap before the delayed report stays routed.
-            if (key != routed || routedAt == 0) routedAt = now;
+            // Keep the first publication time of the same output within one
+            // inquiry so a tap before the delayed report stays routed. A later
+            // inquiry's first publication refreshes it, or a page reopened
+            // after 45 seconds would inherit an expired selection.
+            if (key != routed || routedAt == 0 || routedAt < inquiry) routedAt = now;
             routed = key;
             found.remove(routed);
         }

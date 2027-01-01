@@ -121,6 +121,7 @@ STUBS = {
     "android.system.Os": """
         public static boolean shortWrite, acl, ended, early;
         public static long written;
+        public static long deadline = 5120;
         public static Runnable tap;
         public static final java.util.List<byte[]> packets = new java.util.ArrayList<>();
         public static final java.util.List<android.content.Intent> broadcasts = new java.util.ArrayList<>();
@@ -140,7 +141,7 @@ STUBS = {
                 android.content.Context.listener.onReceive(null,
                         new android.content.Intent(android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED));
             }
-            return ended || android.os.SystemClock.now >= 5120 ? 1 : 0;
+            return ended || android.os.SystemClock.now >= deadline ? 1 : 0;
         }
         public static void shutdown(java.io.FileDescriptor fd, int how) throws ErrnoException { ended=true; }
         public static int write(java.io.FileDescriptor fd, byte[] b, int offset, int size)
@@ -405,6 +406,39 @@ public class InquiryReplay {
         check(pairing.audio.take(request, SystemClock.now + 2) == null);
         Kernel.carPlay = true;
     }
+    private static void routedRevisit() throws Exception {
+        android.os.Build.VERSION.SDK_INT = 37;
+        Kernel.carPlay = true;
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+        Os.shortWrite = Os.ended = Os.acl = false;
+        byte[] request = {'C',1,2,3,4,5,6};
+        // The pairing (and its AudioPeers) survives separate inquiries: the
+        // headset is reported on every visit, but nothing is selected until
+        // the last one, reopened more than 45 seconds after the first. An
+        // expired publication time must not survive the later re-reports.
+        BluetoothPairing pairing = new BluetoothPairing();
+        for (long start : new long[]{350, 40_000, 60_000}) {
+            SystemClock.now = start;
+            Os.deadline = start + 5120;
+            BluetoothAdapter.started = BluetoothAdapter.cancelled = Os.written = -1;
+            Os.packets.clear();
+            Os.broadcasts.clear();
+            android.util.Log.last = null;
+            BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()},
+                    new BluetoothDiscovery(), pairing, 0);
+            check(Context.listener == null);
+            // One routed record per visit, published by the current inquiry.
+            check(Os.packets.size() == 1);
+            check(BluetoothAdapter.started == start);
+            check(Os.written == start + 1280);
+            pairing.audio.input(SystemClock.now + 1);
+            check(pairing.audio.routed(request, SystemClock.now + 2));
+            check(pairing.audio.take(request, SystemClock.now + 2) == null);
+        }
+        Os.deadline = 5120;
+    }
     private static void refusals() throws Exception {
         BluetoothAdapter.connected = 0;
         BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
@@ -501,6 +535,7 @@ public class InquiryReplay {
         routedDuringStop(false);
         routedDuringStop(true);
         refusals();
+        routedRevisit();
     }
 }
 """

@@ -102,6 +102,9 @@ final class BluetoothInquiry extends BroadcastReceiver {
         BluetoothAdapter adapter = BluetoothLink.adapter(context);
         if (adapter == null) return;
         BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = pairing.audio;
+        // This inquiry re-reports the environment; a routed selection kept
+        // from an earlier inquiry must not outlive its publication time.
+        audio.begin(SystemClock.elapsedRealtime());
         boolean observeAccessory = Build.VERSION.SDK_INT >= 36 && Kernel.carPlayBluetooth();
         // Android 17 can already route media to a connected A2DP output.
         // Report that output after the first inquiry interval, as before,
